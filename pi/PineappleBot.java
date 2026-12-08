@@ -1,4 +1,4 @@
-package PineappleBot;
+package pi;
 
 import java.awt.Color;
 import java.io.File;

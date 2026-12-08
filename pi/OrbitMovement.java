@@ -1,4 +1,4 @@
-package PineappleBot;
+package pi;
 
 import java.util.ArrayList;
 
