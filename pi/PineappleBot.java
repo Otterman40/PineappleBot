@@ -1,13 +1,12 @@
 package pi;
 
 import java.awt.Color;
-import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 
 import robocode.AdvancedRobot;
-import robocode.BattleEndedEvent;
 import robocode.Bullet;
+import robocode.BulletHitBulletEvent;
 import robocode.BulletHitEvent;
 import robocode.HitByBulletEvent;
 import robocode.HitRobotEvent;
@@ -24,14 +23,15 @@ public class PineappleBot extends AdvancedRobot {
     private EnemyTracker.Enemy target;
 
     public void run() {
+        // Load the bundled seed once, in the first round. KnnTargeting keeps its
+        // data in static fields, so later rounds of the same battle keep what was
+        // learned. Nothing is saved between battles.
         if (getRoundNum() == 0) {
-            File modelFile = getDataFile("knn.dat");
-            try (InputStream bundledModel = modelFile.isFile()
-                    ? null
-                    : getClass().getResourceAsStream("knn.dat")) {
-                gun.load(modelFile, bundledModel);
+            try (InputStream bundledModel = KnnSeed.open()) {
+                gun.loadBundled(bundledModel);
             } catch (IOException error) {
-                out.println("PineappleBot could not load its KNN model: " + error);
+                out.println("PineappleBot could not load its bundled KNN model: " +
+                    error);
             }
         }
         setBodyColor(new Color(246, 190, 45));
@@ -46,6 +46,7 @@ public class PineappleBot extends AdvancedRobot {
 
         while (true) {
             long now = getTime();
+            tracker.recordRobotState(now);
             tracker.prune(now);
             target = tracker.chooseTarget(now, target);
             movement.update(target, now);
@@ -58,17 +59,19 @@ public class PineappleBot extends AdvancedRobot {
     }
 
     public void onScannedRobot(ScannedRobotEvent event) {
+        long now = getTime();
+        tracker.recordRobotState(now);
         double absoluteBearing = getHeadingRadians() + event.getBearingRadians();
         double enemyX = getX() + Math.sin(absoluteBearing) * event.getDistance();
         double enemyY = getY() + Math.cos(absoluteBearing) * event.getDistance();
         EnemyTracker.Enemy scanned = tracker.scan(
-            event, enemyX, enemyY, absoluteBearing, getTime());
-        target = tracker.chooseTarget(getTime(), target);
+            event, enemyX, enemyY, absoluteBearing, now);
+        target = tracker.chooseTarget(now, target);
 
         if (target == scanned) {
             Bullet bullet = gun.aimAndFire(this, target, event, absoluteBearing);
             if (bullet != null) {
-                tracker.onOurBulletFired(target, bullet, getTime());
+                tracker.onOurBulletFired(target, bullet, absoluteBearing, now);
             }
             double radarTurn = Utils.normalRelativeAngle(
                 absoluteBearing - getRadarHeadingRadians());
@@ -84,7 +87,12 @@ public class PineappleBot extends AdvancedRobot {
         tracker.onBulletHit(event);
     }
 
+    public void onBulletHitBullet(BulletHitBulletEvent event) {
+        tracker.onBulletHitBullet(event, getTime());
+    }
+
     public void onHitByBullet(HitByBulletEvent event) {
+        tracker.onHitByBullet(event, getTime());
         movement.reverse();
     }
 
@@ -101,14 +109,6 @@ public class PineappleBot extends AdvancedRobot {
         tracker.onRobotDeath(event);
         if (target != null && target.name.equals(event.getName())) {
             target = null;
-        }
-    }
-
-    public void onBattleEnded(BattleEndedEvent event) {
-        try {
-            gun.save(getDataFile("knn.dat"));
-        } catch (IOException error) {
-            out.println("PineappleBot could not save its KNN model: " + error);
         }
     }
 }

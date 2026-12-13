@@ -8,21 +8,91 @@ import java.util.Map;
 
 import robocode.AdvancedRobot;
 import robocode.Bullet;
+import robocode.BulletHitBulletEvent;
 import robocode.BulletHitEvent;
+import robocode.HitByBulletEvent;
 import robocode.HitRobotEvent;
 import robocode.RobotDeathEvent;
+import robocode.Rules;
 import robocode.ScannedRobotEvent;
 import robocode.util.Utils;
 
 final class EnemyTracker {
+    private static final int ROBOT_HISTORY_SIZE = 128;
+
     private final AdvancedRobot robot;
     private final KnnTargeting gun;
     private final Map<String, Enemy> enemies = new HashMap<String, Enemy>();
     private final ArrayList<ShotWave> waves = new ArrayList<ShotWave>();
+    private final RobotState[] robotHistory = new RobotState[ROBOT_HISTORY_SIZE];
+    private int robotHistoryNext;
+    private int robotHistoryCount;
 
     EnemyTracker(AdvancedRobot robot, KnnTargeting gun) {
         this.robot = robot;
         this.gun = gun;
+    }
+
+    void recordRobotState(long now) {
+        int lastIndex = (robotHistoryNext + ROBOT_HISTORY_SIZE - 1) %
+            ROBOT_HISTORY_SIZE;
+        if (robotHistoryCount > 0 && robotHistory[lastIndex].time == now) {
+            robotHistory[lastIndex] = new RobotState(now, robot.getX(),
+                robot.getY(), robot.getHeadingRadians(), robot.getVelocity());
+            return;
+        }
+
+        robotHistory[robotHistoryNext] = new RobotState(now, robot.getX(),
+            robot.getY(), robot.getHeadingRadians(), robot.getVelocity());
+        robotHistoryNext = (robotHistoryNext + 1) % ROBOT_HISTORY_SIZE;
+        robotHistoryCount = Math.min(robotHistoryCount + 1, ROBOT_HISTORY_SIZE);
+    }
+
+    private RobotState robotStateAt(long time) {
+        RobotState before = null;
+        RobotState after = null;
+        for (RobotState state : robotHistory) {
+            if (state == null) {
+                continue;
+            }
+            if (state.time <= time &&
+                    (before == null || state.time > before.time)) {
+                before = state;
+            }
+            if (state.time >= time &&
+                    (after == null || state.time < after.time)) {
+                after = state;
+            }
+        }
+        if (before == null || after == null) {
+            return null;
+        }
+        if (before.time == after.time) {
+            return before;
+        }
+
+        double fraction = (double) (time - before.time) /
+            (after.time - before.time);
+        double heading = before.heading + Utils.normalRelativeAngle(
+            after.heading - before.heading) * fraction;
+        return new RobotState(time,
+            before.x + (after.x - before.x) * fraction,
+            before.y + (after.y - before.y) * fraction,
+            heading,
+            before.velocity + (after.velocity - before.velocity) * fraction);
+    }
+
+    /** Our movement situation when an enemy fired, used to segment its aim. */
+    private double[] selfFeatures(RobotState self, long fireTime, double distance,
+            double lateralSpeed) {
+        RobotState earlier = robotStateAt(fireTime - 2);
+        double acceleration = earlier == null ? 0 :
+            clamp(Math.abs(self.velocity) - Math.abs(earlier.velocity), -2, 1);
+        return new double[] {
+            distance / 800.0,
+            Math.abs(lateralSpeed) / 8.0,
+            (acceleration + 2) / 3.0
+        };
     }
 
     Enemy scan(ScannedRobotEvent event, double x, double y,
@@ -52,17 +122,33 @@ final class EnemyTracker {
                 direction != enemy.lastLateralDirection;
 
             if (enemy.energyDropReliable) {
-                double energyDrop = enemy.energy - event.getEnergy() - enemy.damageSinceScan;
+                double energyDrop = enemy.energy - event.getEnergy() -
+                    enemy.damageSinceScan -
+                    wallHitDamage(enemy, previousVelocity, event.getVelocity(), x, y);
                 if (energyDrop >= 0.1 && energyDrop <= 3.0) {
                     long fireTime = enemy.lastScanTime + interval / 2;
                     double fraction = (double) (fireTime - enemy.lastScanTime) / interval;
                     double sourceX = enemy.x + (x - enemy.x) * fraction;
                     double sourceY = enemy.y + (y - enemy.y) * fraction;
-                    double bearing = Math.atan2(robot.getX() - sourceX, robot.getY() - sourceY);
-                    waves.add(new ShotWave(enemy.name, sourceX, sourceY, bearing,
-                        20 - 3 * energyDrop, energyDrop, fireTime,
-                        Math.hypot(robot.getX() - sourceX, robot.getY() - sourceY),
-                        Math.abs(enemy.lateralSpeed), direction, enemy.features(), true));
+                    RobotState selfAtFire = robotStateAt(fireTime - 1);
+                    if (selfAtFire == null) {
+                        selfAtFire = robotStateAt(fireTime);
+                    }
+                    if (selfAtFire != null) {
+                        double bearing = Math.atan2(
+                            selfAtFire.x - sourceX, selfAtFire.y - sourceY);
+                        double selfLateralSpeed = selfAtFire.velocity *
+                            Math.sin(selfAtFire.heading - bearing - Math.PI);
+                        waves.add(new ShotWave(enemy.name, sourceX, sourceY, bearing,
+                            20 - 3 * energyDrop, energyDrop, fireTime,
+                            Math.hypot(selfAtFire.x - sourceX, selfAtFire.y - sourceY),
+                            Math.abs(selfLateralSpeed),
+                            selfLateralSpeed >= 0 ? 1 : -1,
+                            selfFeatures(selfAtFire, fireTime,
+                                Math.hypot(selfAtFire.x - sourceX,
+                                    selfAtFire.y - sourceY),
+                                selfLateralSpeed), true));
+                    }
                 }
             }
             enemy.energyDropReliable = true;
@@ -82,6 +168,24 @@ final class EnemyTracker {
         enemy.lastLateralDirection = enemy.lateralSpeed >= 0 ? 1 : -1;
         learnWaveCrossings(enemy, x, y, now);
         return enemy;
+    }
+
+    /**
+     * Estimates wall damage when an enemy stops abruptly against a wall, so the
+     * energy loss is not mistaken for a fired bullet.
+     */
+    private double wallHitDamage(Enemy enemy, double previousVelocity,
+            double velocity, double x, double y) {
+        if (Math.abs(previousVelocity) <= 2 || Math.abs(velocity) > 0.01) {
+            return 0;
+        }
+        double wallMargin = Math.min(
+            Math.min(x, robot.getBattleFieldWidth() - x),
+            Math.min(y, robot.getBattleFieldHeight() - y));
+        if (wallMargin > 18.5) {
+            return 0;
+        }
+        return Rules.getWallHitDamage(previousVelocity);
     }
 
     private void learnWaveCrossings(Enemy enemy, double x, double y, long now) {
@@ -133,12 +237,82 @@ final class EnemyTracker {
         }
     }
 
-    void onOurBulletFired(Enemy enemy, Bullet bullet, long fireTime) {
+    void onOurBulletFired(Enemy enemy, Bullet bullet, double absoluteBearing,
+            long fireTime) {
         int direction = enemy.lateralSpeed >= 0 ? 1 : -1;
+        // Guess factors are measured from the head-on bearing at fire time,
+        // matching how KnnTargeting applies them when aiming.
         waves.add(new ShotWave(enemy.name, bullet.getX(), bullet.getY(),
-            bullet.getHeadingRadians(), bullet.getVelocity(), bullet.getPower(),
+            absoluteBearing, bullet.getVelocity(), bullet.getPower(),
             fireTime, enemy.distance, Math.abs(enemy.lateralSpeed), direction,
             enemy.features(), false));
+    }
+
+    void onHitByBullet(HitByBulletEvent event, long now) {
+        Bullet bullet = event.getBullet();
+        Enemy shooter = enemies.get(event.getName());
+        if (shooter != null) {
+            // The shooter regains 3x bullet power; offset it so the next
+            // energy-drop check still detects shots fired in the same interval.
+            shooter.damageSinceScan -= 3 * bullet.getPower();
+        }
+        ShotWave matchedWave = matchEnemyWave(event.getName(), bullet, now);
+        if (matchedWave == null) {
+            return;
+        }
+
+        learnEnemyAim(matchedWave, bullet);
+    }
+
+    private void learnEnemyAim(ShotWave wave, Bullet bullet) {
+        double offset = Utils.normalRelativeAngle(
+            bullet.getHeadingRadians() - wave.bearing);
+        double escapeAngle = Math.asin(Math.min(1, 8 / wave.speed));
+        double guessFactor = clamp(offset / escapeAngle * wave.direction, -1, 1);
+        gun.learnEnemyAim(wave.enemyName, wave.features, guessFactor);
+        wave.learned = true;
+    }
+
+    /** An enemy bullet destroyed by one of ours no longer threatens us. */
+    void onBulletHitBullet(BulletHitBulletEvent event, long now) {
+        Bullet enemyBullet = event.getHitBullet();
+        if (enemyBullet == null || enemyBullet.getName() == null) {
+            return;
+        }
+        ShotWave matchedWave = matchEnemyWave(enemyBullet.getName(), enemyBullet, now);
+        if (matchedWave != null) {
+            learnEnemyAim(matchedWave, enemyBullet);
+        }
+    }
+
+    private ShotWave matchEnemyWave(String enemyName, Bullet bullet, long now) {
+        ShotWave matchedWave = null;
+        double bestMatch = Double.POSITIVE_INFINITY;
+        for (ShotWave wave : waves) {
+            if (!wave.enemyShot || wave.learned ||
+                    !wave.enemyName.equals(enemyName) ||
+                    now < wave.fireTime) {
+                continue;
+            }
+            double powerError = Math.abs(wave.power - bullet.getPower());
+            if (powerError > 0.2) {
+                continue;
+            }
+            double waveRadius = (now - wave.fireTime) * wave.speed;
+            double impactDistance = Math.hypot(
+                bullet.getX() - wave.x, bullet.getY() - wave.y);
+            double radialError = Math.abs(impactDistance - waveRadius);
+            double matchScore = radialError + powerError * 100;
+            if (radialError <= 120 && matchScore < bestMatch) {
+                bestMatch = matchScore;
+                matchedWave = wave;
+            }
+        }
+        return matchedWave;
+    }
+
+    double[] enemyAimProfile(ShotWave wave, int bins) {
+        return gun.enemyAimProfile(wave.enemyName, wave.features, bins);
     }
 
     Enemy chooseTarget(long now, Enemy current) {
@@ -194,7 +368,7 @@ final class EnemyTracker {
         Enemy enemy = enemies.get(event.getName());
         if (enemy != null) {
             double power = event.getBullet().getPower();
-            enemy.damageSinceScan += power <= 1 ? power * 4 : power * 4 - 2;
+            enemy.damageSinceScan += Rules.getBulletDamage(power);
         }
     }
 
@@ -213,6 +387,22 @@ final class EnemyTracker {
 
     static double clamp(double value, double minimum, double maximum) {
         return Math.max(minimum, Math.min(maximum, value));
+    }
+
+    private static final class RobotState {
+        final long time;
+        final double x;
+        final double y;
+        final double heading;
+        final double velocity;
+
+        RobotState(long time, double x, double y, double heading, double velocity) {
+            this.time = time;
+            this.x = x;
+            this.y = y;
+            this.heading = heading;
+            this.velocity = velocity;
+        }
     }
 
     static final class Enemy {

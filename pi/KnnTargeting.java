@@ -1,11 +1,7 @@
 package pi;
 
 import java.io.BufferedInputStream;
-import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
-import java.io.DataOutputStream;
-import java.io.File;
-import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
@@ -14,34 +10,41 @@ import java.util.Map;
 
 import robocode.AdvancedRobot;
 import robocode.Bullet;
-import robocode.RobocodeFileOutputStream;
 import robocode.ScannedRobotEvent;
 import robocode.util.Utils;
 
 final class KnnTargeting {
     private static final int MODEL_MAGIC = 0x50424B4E;
-    private static final int MODEL_VERSION = 1;
+    private static final int MODEL_VERSION = 3;
     private static final int NEIGHBORS = 35;
-    private static final int MAX_SAMPLES_PER_ENEMY = 900;
+    private static final int MAX_ENEMIES = 64;
+    private static final int MAX_SAMPLES_PER_ENEMY = 150;
+    private static final int MAX_TOTAL_SAMPLES = 4800;
+    private static final int MAX_LEGACY_SAMPLES_PER_ENEMY = 900;
+    private static final int MAX_AIM_SAMPLES_PER_ENEMY = 64;
     private static final int BINS = 31;
     private static final int MIDDLE = BINS / 2;
     private static final double[] FEATURE_WEIGHTS = {0.7, 1.0, 0.8, 0.8, 0.55};
     private static final Map<String, ArrayList<Sample>> data =
         new HashMap<String, ArrayList<Sample>>();
+    private static final double SEGMENT_FLOOR = 0.25;
+    private static final double SEGMENT_WIDTH = 0.12;
+    private static final Map<String, ArrayList<double[]>> enemyHits =
+        new HashMap<String, ArrayList<double[]>>();
+    private static final Map<String, ArrayList<Double>> enemyAimHistory =
+        new HashMap<String, ArrayList<Double>>();
     private static long sampleNumber;
+    private static int totalSampleCount;
     private static boolean loaded;
 
-    void load(File file) throws IOException {
-        load(file, null);
-    }
-
-    void load(File file, InputStream bundledModel) throws IOException {
+    void loadBundled(InputStream bundledModel) throws IOException {
         if (loaded) {
             return;
         }
-        InputStream modelStream = file.isFile()
-            ? new FileInputStream(file)
-            : bundledModel;
+        loadModel(bundledModel);
+    }
+
+    private void loadModel(InputStream modelStream) throws IOException {
         if (modelStream == null) {
             loaded = true;
             return;
@@ -49,43 +52,85 @@ final class KnnTargeting {
 
         Map<String, ArrayList<Sample>> loadedData =
             new HashMap<String, ArrayList<Sample>>();
+        Map<String, ArrayList<Double>> loadedAimHistory =
+            new HashMap<String, ArrayList<Double>>();
         long highestSequence = 0;
         try (DataInputStream input = new DataInputStream(
                 new BufferedInputStream(modelStream))) {
-            if (input.readInt() != MODEL_MAGIC || input.readInt() != MODEL_VERSION) {
+            if (input.readInt() != MODEL_MAGIC) {
+                throw new IOException("Unsupported PineappleBot KNN model format.");
+            }
+            int modelVersion = input.readInt();
+            if (modelVersion < 1 || modelVersion > MODEL_VERSION) {
                 throw new IOException("Unsupported PineappleBot KNN model format.");
             }
             long savedSampleNumber = input.readLong();
             int enemyCount = input.readInt();
-            if (savedSampleNumber < 0 || enemyCount < 0 || enemyCount > 2048) {
+            if (savedSampleNumber < 0 || enemyCount < 0 ||
+                    enemyCount > MAX_ENEMIES) {
                 throw new IOException("Invalid PineappleBot KNN model header.");
             }
             for (int enemyIndex = 0; enemyIndex < enemyCount; enemyIndex++) {
                 String name = input.readUTF();
                 int sampleCount = input.readInt();
-                if (sampleCount < 0 || sampleCount > MAX_SAMPLES_PER_ENEMY ||
+                int perEnemyLimit = modelVersion == 1
+                    ? MAX_LEGACY_SAMPLES_PER_ENEMY
+                    : MAX_SAMPLES_PER_ENEMY;
+                if (sampleCount < 0 || sampleCount > perEnemyLimit ||
                         loadedData.containsKey(name)) {
                     throw new IOException("Invalid KNN sample list for " + name + ".");
                 }
-                ArrayList<Sample> samples = new ArrayList<Sample>(sampleCount);
+                ArrayList<Sample> samples = new ArrayList<Sample>(
+                    Math.min(sampleCount, MAX_SAMPLES_PER_ENEMY));
                 for (int sampleIndex = 0; sampleIndex < sampleCount; sampleIndex++) {
                     double[] features = new double[FEATURE_WEIGHTS.length];
                     for (int featureIndex = 0; featureIndex < features.length; featureIndex++) {
-                        features[featureIndex] = input.readDouble();
+                        features[featureIndex] = modelVersion == 1
+                            ? input.readDouble()
+                            : input.readFloat();
                         if (!Double.isFinite(features[featureIndex])) {
                             throw new IOException("Non-finite KNN feature in model.");
                         }
                     }
-                    double guessFactor = input.readDouble();
+                    double guessFactor = modelVersion == 1
+                        ? input.readDouble()
+                        : input.readFloat();
                     long sequence = input.readLong();
                     if (!Double.isFinite(guessFactor) || guessFactor < -1 ||
                             guessFactor > 1 || sequence < 0) {
                         throw new IOException("Invalid KNN sample in model.");
                     }
-                    samples.add(new Sample(features, guessFactor, sequence));
+                    if (sampleIndex >= sampleCount - MAX_SAMPLES_PER_ENEMY) {
+                        samples.add(new Sample(features, guessFactor, sequence));
+                    }
                     highestSequence = Math.max(highestSequence, sequence + 1);
                 }
                 loadedData.put(name, samples);
+            }
+            if (modelVersion >= 3) {
+                int aimEnemyCount = input.readInt();
+                if (aimEnemyCount < 0 || aimEnemyCount > MAX_ENEMIES) {
+                    throw new IOException("Invalid KNN aim-history header.");
+                }
+                for (int enemyIndex = 0; enemyIndex < aimEnemyCount; enemyIndex++) {
+                    String name = input.readUTF();
+                    int sampleCount = input.readInt();
+                    if (sampleCount < 0 ||
+                            sampleCount > MAX_AIM_SAMPLES_PER_ENEMY ||
+                            loadedAimHistory.containsKey(name)) {
+                        throw new IOException("Invalid aim history for " + name + ".");
+                    }
+                    ArrayList<Double> samples = new ArrayList<Double>(sampleCount);
+                    for (int sampleIndex = 0; sampleIndex < sampleCount; sampleIndex++) {
+                        double guessFactor = input.readFloat();
+                        if (!Double.isFinite(guessFactor) || guessFactor < -1 ||
+                                guessFactor > 1) {
+                            throw new IOException("Invalid enemy aim sample.");
+                        }
+                        samples.add(guessFactor);
+                    }
+                    loadedAimHistory.put(name, samples);
+                }
             }
             if (input.read() != -1) {
                 throw new IOException("Unexpected trailing data in KNN model.");
@@ -95,29 +140,13 @@ final class KnnTargeting {
 
         data.clear();
         data.putAll(loadedData);
-        loaded = true;
-    }
-
-    void save(File file) throws IOException {
-        try (DataOutputStream output = new DataOutputStream(
-                new BufferedOutputStream(new RobocodeFileOutputStream(file)))) {
-            output.writeInt(MODEL_MAGIC);
-            output.writeInt(MODEL_VERSION);
-            output.writeLong(sampleNumber);
-            output.writeInt(data.size());
-            for (Map.Entry<String, ArrayList<Sample>> entry : data.entrySet()) {
-                output.writeUTF(entry.getKey());
-                output.writeInt(entry.getValue().size());
-                for (Sample sample : entry.getValue()) {
-                    for (double feature : sample.features) {
-                        output.writeDouble(feature);
-                    }
-                    output.writeDouble(sample.guessFactor);
-                    output.writeLong(sample.sequence);
-                }
-            }
-            output.flush();
+        enemyAimHistory.clear();
+        enemyAimHistory.putAll(loadedAimHistory);
+        totalSampleCount = 0;
+        for (ArrayList<Sample> samples : data.values()) {
+            totalSampleCount += samples.size();
         }
+        trimToModelLimits();
         loaded = true;
     }
 
@@ -129,8 +158,99 @@ final class KnnTargeting {
         }
         samples.add(new Sample(features.clone(),
             EnemyTracker.clamp(guessFactor, -1, 1), sampleNumber++));
+        totalSampleCount++;
         if (samples.size() > MAX_SAMPLES_PER_ENEMY) {
             samples.remove(0);
+            totalSampleCount--;
+        }
+        trimToModelLimits();
+    }
+
+    void learnEnemyAim(String enemyName, double[] features, double guessFactor) {
+        ArrayList<double[]> hits = enemyHits.get(enemyName);
+        if (hits == null) {
+            hits = new ArrayList<double[]>();
+            enemyHits.put(enemyName, hits);
+        }
+        double[] hit = new double[features.length + 1];
+        hit[0] = EnemyTracker.clamp(guessFactor, -1, 1);
+        System.arraycopy(features, 0, hit, 1, features.length);
+        hits.add(hit);
+        if (hits.size() > MAX_AIM_SAMPLES_PER_ENEMY) {
+            hits.remove(0);
+        }
+    }
+
+    /**
+     * Learned danger by guess factor for a wave fired in a situation like
+     * {@code features}, scaled by confidence (0 to 0.9), or null before 3 hits.
+     * Hits from similar situations weigh more, but every hit counts a little.
+     */
+    double[] enemyAimProfile(String enemyName, double[] features, int bins) {
+        ArrayList<double[]> hits = enemyHits.get(enemyName);
+        if (hits == null || hits.size() < 3) {
+            return null;
+        }
+        double[] profile = new double[bins + 1];
+        double totalWeight = 0;
+        double[] weights = new double[hits.size()];
+        for (int i = 0; i < hits.size(); i++) {
+            double[] hit = hits.get(i);
+            double distance = 0;
+            for (int f = 0; f < features.length; f++) {
+                double difference = features[f] - hit[f + 1];
+                distance += difference * difference;
+            }
+            weights[i] = SEGMENT_FLOOR + Math.exp(-distance / SEGMENT_WIDTH);
+            totalWeight += weights[i];
+        }
+        for (int bin = 0; bin < bins; bin++) {
+            double guessFactor = bin * 2.0 / (bins - 1) - 1;
+            double risk = 0;
+            for (int i = 0; i < hits.size(); i++) {
+                risk += weights[i] * gaussian(guessFactor, hits.get(i)[0], 0.18);
+            }
+            profile[bin] = risk / totalWeight;
+        }
+        profile[bins] = Math.min(0.9, hits.size() / 12.0 * 0.9);
+        return profile;
+    }
+
+    private static double gaussian(double value, double center, double width) {
+        double normalized = (value - center) / width;
+        return Math.exp(-0.5 * normalized * normalized);
+    }
+
+    private static void trimToModelLimits() {
+        while (totalSampleCount > MAX_TOTAL_SAMPLES || data.size() > MAX_ENEMIES) {
+            boolean removeWholeEnemy = data.size() > MAX_ENEMIES;
+            String oldestEnemy = null;
+            long oldestSequence = Long.MAX_VALUE;
+            for (Map.Entry<String, ArrayList<Sample>> entry : data.entrySet()) {
+                ArrayList<Sample> samples = entry.getValue();
+                long sequence = samples.isEmpty()
+                    ? Long.MIN_VALUE
+                    : samples.get(0).sequence;
+                if (sequence < oldestSequence) {
+                    oldestEnemy = entry.getKey();
+                    oldestSequence = sequence;
+                }
+            }
+            if (oldestEnemy == null) {
+                totalSampleCount = 0;
+                return;
+            }
+            ArrayList<Sample> oldestSamples = data.get(oldestEnemy);
+            if (removeWholeEnemy) {
+                totalSampleCount -= oldestSamples.size();
+                data.remove(oldestEnemy);
+            } else {
+                oldestSamples.remove(0);
+                totalSampleCount--;
+                if (oldestSamples.isEmpty()) {
+                    data.remove(oldestEnemy);
+                }
+            }
         }
     }
 

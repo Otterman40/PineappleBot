@@ -1,6 +1,7 @@
 package pi;
 
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 
 import robocode.AdvancedRobot;
 import robocode.util.Utils;
@@ -13,6 +14,10 @@ final class OrbitMovement {
         Math.PI, -Math.PI * 11 / 12, Math.PI * 11 / 12
     };
 
+    private static final int PROFILE_BINS = 61;
+
+    private final IdentityHashMap<EnemyTracker.ShotWave, double[]> profiles =
+        new IdentityHashMap<EnemyTracker.ShotWave, double[]>();
     private final AdvancedRobot robot;
     private final EnemyTracker tracker;
     private int orbitDirection = 1;
@@ -31,6 +36,7 @@ final class OrbitMovement {
             return;
         }
         lastPlanTime = now;
+        profiles.clear();
 
         long scanAge = Math.max(0, now - target.lastScanTime);
         double[][] targetPath = predictPath(target, Math.min(scanAge, 20), 26);
@@ -165,11 +171,19 @@ final class OrbitMovement {
         return positions;
     }
 
+    private double[] profileFor(EnemyTracker.ShotWave wave) {
+        if (!profiles.containsKey(wave)) {
+            profiles.put(wave, tracker.enemyAimProfile(wave, PROFILE_BINS));
+        }
+        return profiles.get(wave);
+    }
+
     private double waveRisk(double x, double y, long time) {
         ArrayList<EnemyTracker.ShotWave> waves = tracker.getWaves();
         double risk = 0;
         for (EnemyTracker.ShotWave wave : waves) {
-            if (!wave.enemyShot) {
+            // learned enemy waves already hit us or were shot down.
+            if (!wave.enemyShot || wave.learned) {
                 continue;
             }
             double radius = Math.max(0, time - wave.fireTime) * wave.speed;
@@ -179,13 +193,31 @@ final class OrbitMovement {
                 continue;
             }
             double angle = Math.atan2(x - wave.x, y - wave.y);
-            double angleGap = Math.abs(Utils.normalRelativeAngle(angle - wave.bearing));
+            double angleOffset = Utils.normalRelativeAngle(angle - wave.bearing);
             double escapeAngle = Math.asin(Math.min(1, 8 / wave.speed));
-            double likelihood = angleGap < escapeAngle * 1.5 ? 1 : 0.22;
-            risk += likelihood * wave.power * 10 *
+            double guessFactor = EnemyTracker.clamp(
+                angleOffset / escapeAngle * wave.direction, -1, 1);
+            double linearGuessFactor = -wave.lateralSpeed / 8;
+            double headOnRisk = gaussian(guessFactor, 0, 0.2);
+            double linearRisk = gaussian(guessFactor, linearGuessFactor, 0.24);
+            double likelyAimRisk = 0.12 + 0.55 * headOnRisk + 0.33 * linearRisk;
+            double likelihood = likelyAimRisk;
+            double[] profile = profileFor(wave);
+            if (profile != null) {
+                int bin = (int) Math.round((guessFactor + 1) / 2 * (PROFILE_BINS - 1));
+                double confidence = profile[PROFILE_BINS];
+                likelihood = likelyAimRisk * (1 - confidence) +
+                    profile[bin] * confidence;
+            }
+            risk += likelihood * wave.power * 18 *
                 Math.exp(-radialGap * radialGap / 850);
         }
         return risk;
+    }
+
+    private static double gaussian(double value, double center, double width) {
+        double normalized = (value - center) / width;
+        return Math.exp(-0.5 * normalized * normalized);
     }
 
     void reverse() {
@@ -204,4 +236,5 @@ final class OrbitMovement {
             this.positions = positions;
         }
     }
+
 }
